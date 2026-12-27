@@ -10,6 +10,38 @@ fn clip_str(s: &str, max_chars: usize) -> String {
     format!("{truncated}…")
 }
 
+/// Как человек называет такую сущность, если в её имени этого нет: «влажность в зале» для датчика «Probe».
+fn kind_words(e: &Entity) -> &'static str {
+    match (e.domain(), e.attributes["device_class"].as_str().unwrap_or("")) {
+        ("sensor", "temperature") => "датчик температура градусы",
+        ("sensor", "humidity") => "датчик влажность",
+        ("sensor", "illuminance") => "датчик освещённость яркость",
+        ("sensor", "carbon_dioxide") => "датчик углекислый газ co2",
+        ("sensor", "pressure" | "atmospheric_pressure") => "датчик давление",
+        ("sensor", "power") => "датчик мощность",
+        ("sensor", "energy") => "датчик энергия расход",
+        ("sensor", "voltage") => "датчик напряжение",
+        ("sensor", "battery") => "датчик батарея заряд",
+        ("binary_sensor", "door" | "opening" | "garage_door") => "датчик дверь",
+        ("binary_sensor", "window") => "датчик окно",
+        ("binary_sensor", "motion" | "occupancy" | "presence") => "датчик движение присутствие",
+        ("binary_sensor", "moisture") => "датчик протечка",
+        ("binary_sensor", "smoke") => "датчик дым",
+        ("sensor" | "binary_sensor", _) => "датчик",
+        ("light", _) => "свет лампа",
+        ("switch", "outlet") => "розетка",
+        ("switch", _) => "выключатель",
+        ("climate", _) => "климат кондиционер термостат",
+        ("cover", _) => "штора шторы жалюзи",
+        ("fan", _) => "вентилятор",
+        ("vacuum", _) => "пылесос",
+        ("lock", _) => "замок",
+        ("camera", _) => "камера",
+        ("humidifier", _) => "увлажнитель",
+        _ => "",
+    }
+}
+
 fn encode_iso_for_query(ts: &str) -> String {
     ts.replace(':', "%3A").replace('+', "%2B")
 }
@@ -625,6 +657,10 @@ impl Client {
                         "set_value"
                     }
                 }
+                "vacuum" => {
+                    data["segments"] = json!(rooms::segments(&ids)?);
+                    "vacuum_clean_segment"
+                }
                 _ => {
                     return Err(
                         "Для комнаты нужен сценарий уборки или действие пылесоса из Home Assistant."
@@ -633,7 +669,7 @@ impl Client {
                 }
             };
             let requested = jiff::Timestamp::now();
-            self.service(domain, service, data)
+            self.service(if domain == "vacuum" { "dreame_vacuum" } else { domain }, service, data)
                 .await
                 .map_err(|e| format!("Команда не выполнена: {e}"))?;
             self.cache.lock().unwrap().fetched = None;
@@ -682,7 +718,8 @@ impl Client {
         // Multiple rooms
         let all_same_xiaomi = resolved
             .iter()
-            .all(|r| r.entity == resolved[0].entity && matches!(r.entity.split('.').next(), Some("notify" | "text")));
+            .all(|r| r.entity == resolved[0].entity && matches!(r.entity.split('.').next(), Some("notify" | "text" | "vacuum")));
+        let dreame = resolved[0].entity.starts_with("vacuum.");
         if all_same_xiaomi {
             let mut combined_ids = Vec::new();
             for r in &resolved {
@@ -696,6 +733,8 @@ impl Client {
                         Value::Number(n) => n.to_string(),
                         _ => id,
                     };
+                } else if dreame {
+                    return Err("Комната на карте пылесоса изменилась. Обнови список комнат в подключении Home Assistant.".into());
                 }
                 if id.is_empty() {
                     return Err("У одной из комнат не указан номер зоны на карте пылесоса.".into());
@@ -706,14 +745,17 @@ impl Client {
             let domain = target_entity.split('.').next().unwrap_or("");
             let value = format!("'{}'", combined_ids.join(",").replace('\'', "''"));
             let mut data = json!({"entity_id": target_entity});
-            let svc = if domain == "notify" {
+            let svc = if dreame {
+                data["segments"] = json!(rooms::segments(&combined_ids.join(","))?);
+                "vacuum_clean_segment"
+            } else if domain == "notify" {
                 data["message"] = value.into();
                 "send_message"
             } else {
                 data["value"] = value.into();
                 "set_value"
             };
-            self.service(domain, svc, data)
+            self.service(if dreame { "dreame_vacuum" } else { domain }, svc, data)
                 .await
                 .map_err(|e| format!("Команда не выполнена: {e}"))?;
             self.cache.lock().unwrap().fetched = None;
@@ -799,10 +841,13 @@ impl Client {
         let st = self.ws.state.read().unwrap();
 
         let mut hits: Vec<String> = Vec::new();
+        // Слова запроса разошлись по имени, комнате и виду датчика: «зал температура» (#5).
+        let mut spread: Vec<String> = Vec::new();
         for e in &entities {
             if self.is_excluded(e) {
                 continue;
             }
+            let mut exact = true;
             if !domain_filter.is_empty() && e.domain() != domain_filter {
                 continue;
             }
@@ -838,7 +883,13 @@ impl Client {
                             || (!area_name.is_empty()
                                 && subset_stems(&q_stems, &stems(area_name)))));
                 if !alias_hit && !text_hit {
-                    continue;
+                    let names = self.cfg.aliases.iter().filter(|al| al.entity_id == e.entity_id).map(|al| al.name.as_str());
+                    let rooms = area.iter().flat_map(|ar| ar.aliases.iter().map(String::as_str));
+                    let words: Vec<&str> = names.chain(rooms).chain([area_name, device, e.name(), kind_words(e)]).collect();
+                    if !subset_stems(&q_stems, &stems(&words.join(" "))) {
+                        continue;
+                    }
+                    exact = false;
                 }
             }
             let area_tag = area
@@ -850,7 +901,11 @@ impl Client {
             } else {
                 format!(" (устройство «{device}»)")
             };
-            hits.push(format!(
+            let list = if exact { &mut hits } else { &mut spread };
+            if list.len() >= 25 {
+                continue;
+            }
+            list.push(format!(
                 "{} «{}»{device_tag}{area_tag}: {}",
                 e.entity_id,
                 e.name(),
@@ -860,6 +915,8 @@ impl Client {
                 break;
             }
         }
+        hits.extend(spread);
+        hits.truncate(25);
         if hits.is_empty() {
             Ok("Ничего не найдено в Home Assistant.".into())
         } else {

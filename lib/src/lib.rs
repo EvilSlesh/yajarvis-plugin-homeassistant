@@ -717,6 +717,7 @@ impl HomeAssistant {
                     || !known(&r.entity)
                     || !["script", "notify", "text"]
                         .contains(&r.entity.split('.').next().unwrap_or(""))
+                        && !entities.iter().any(|e| e.entity_id == r.entity && r.vacuum == r.entity && rooms::is_dreame(e))
                 {
                     return Err(
                         "Выбери существующий сценарий или действие уборки для каждой комнаты"
@@ -836,6 +837,15 @@ impl HomeAssistant {
     }
 }
 
+/// Дом с сотнями устройств отвечает мегабайтами. Больше этого колонке не хватит памяти.
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
+
+fn too_big(size: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    let given = if size > 0 { format!("{} МиБ", size / MIB) } else { "слишком большой".into() };
+    format!("Ответ Home Assistant {given}, а колонка принимает до {} МиБ. Уберите лишние устройства из доступа этого пользователя Home Assistant", MAX_ANSWER / MIB)
+}
+
 impl Client {
     pub(crate) async fn request_text(
         &self,
@@ -845,14 +855,18 @@ impl Client {
     ) -> Result<String, String> {
         let req = self.request_builder(method, path, body)?;
         let mut response = Self::send(req).await?;
-        let mut bytes = Vec::new();
+        let size = response.content_length().unwrap_or(0) as usize;
+        if size > MAX_ANSWER {
+            return Err(too_big(size));
+        }
+        let mut bytes = Vec::with_capacity(size);
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| "Ошибка чтения ответа Home Assistant".to_string())?
         {
-            if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-                return Err("Ответ Home Assistant больше 4 МиБ".into());
+            if bytes.len() + chunk.len() > MAX_ANSWER {
+                return Err(too_big(0));
             }
             bytes.extend_from_slice(&chunk);
         }

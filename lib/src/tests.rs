@@ -126,7 +126,7 @@ async fn service(
             "turn_off" => "off",
             "open_cover" => "open",
             "close_cover" => "closed",
-            "start" if s.ack.load(Ordering::Relaxed) => "cleaning",
+            "start" | "vacuum_clean_segment" if s.ack.load(Ordering::Relaxed) => "cleaning",
             "pause" => "paused",
             "stop" => "idle",
             "return_to_base" => "returning",
@@ -598,6 +598,63 @@ async fn discovers_rooms_from_same_device_via_websocket() {
         result[0]["entity"],
         "notify.robot_start_vacuum_room_sweep_a_7_1"
     );
+}
+
+fn dreame() -> Entity {
+    let mut robot = entity("vacuum.matrix", "docked");
+    robot.attributes = json!({"friendly_name":"Матрица","selected_map":"Дом","rooms":{
+        "Дом":[{"id":1,"name":"Кухня","icon":"mdi:chef-hat"},{"id":4,"name":"Living Room"}],
+        "Дача":[{"id":1,"name":"Веранда"}]}});
+    robot
+}
+async fn dreame_rooms(ha: &HomeAssistant, server: &Server) -> Vec<Room> {
+    let found = ha.request(params(server, "rooms", Value::Null, vec![])).await.unwrap();
+    serde_json::from_value(found).unwrap()
+}
+
+/// Плагин Dreame Vacuum отдаёт комнаты прямо в пылесосе и убирает их своим действием.
+#[tokio::test]
+async fn dreame_rooms_are_found_saved_and_cleaned_by_number() {
+    let server = server(vec![dreame()]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let rooms = dreame_rooms(&ha, &server).await;
+    let names: Vec<_> = rooms.iter().map(|r| (r.name.as_str(), r.room_ids.as_str(), r.entity.as_str())).collect();
+    assert_eq!(names, [("Кухня", "1", "vacuum.matrix"), ("Гостиная", "4", "vacuum.matrix")], "только выбранная карта");
+    let saved = params(&server, "settings.validate", Value::Null, rooms.clone());
+    ha.request(saved).await.expect("найденные комнаты сохраняются");
+    assert_eq!(ha.request(params(&server, "intent", json!("В гостиную отправь пылесос"), rooms.clone())).await.unwrap(), true);
+
+    // Карту перенумеровали: в робот уходит номер с текущей карты.
+    server.state.entities.lock().unwrap()[0].attributes["rooms"]["Дом"][0]["id"] = json!(7);
+    let said = ha.request(params(&server, "command", json!("Пропылесось кухню"), rooms.clone())).await.unwrap();
+    assert!(said.as_str().unwrap().contains("начал уборку"), "{said}");
+    server.state.entities.lock().unwrap()[0].state = "docked".into();
+    let both = json!({"action":"clean_room","rooms":["Кухня","Зал"]}).to_string();
+    let said = ha.request(params(&server, "control", json!(both), rooms.clone())).await.unwrap();
+    assert!(said.as_str().unwrap().contains("«Кухня, Гостиная»"), "{said}");
+    assert_eq!(&*server.state.posts.lock().unwrap(), &[
+        ("dreame_vacuum/vacuum_clean_segment".into(), json!({"entity_id":"vacuum.matrix","segments":[7]})),
+        ("dreame_vacuum/vacuum_clean_segment".into(), json!({"entity_id":"vacuum.matrix","segments":[7, 4]})),
+    ]);
+}
+
+#[tokio::test]
+async fn dreame_room_missing_from_the_current_map_is_never_guessed() {
+    let server = server(vec![dreame()]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let rooms = dreame_rooms(&ha, &server).await;
+    server.state.entities.lock().unwrap()[0].attributes["selected_map"] = json!("Дача");
+    for args in [json!({"action":"clean_room","room":"Кухня"}), json!({"action":"clean_room","rooms":["Кухня","Гостиная"]})] {
+        let said = ha.request(params(&server, "control", json!(args.to_string()), rooms.clone())).await.unwrap();
+        assert!(said.as_str().unwrap().contains("на карте пылесоса изменилась"), "{said}");
+    }
+    assert!(server.state.posts.lock().unwrap().is_empty());
+    // Пылесос без комнат Dreame нельзя назначить действием уборки: иначе уехал бы в никуда.
+    let mut wrong = rooms[0].clone();
+    wrong.entity = "vacuum.simple".into();
+    wrong.vacuum = "vacuum.simple".into();
+    server.state.entities.lock().unwrap().push(entity("vacuum.simple", "docked"));
+    assert!(ha.request(params(&server, "settings.validate", Value::Null, vec![wrong])).await.is_err());
 }
 
 #[tokio::test]
@@ -2003,6 +2060,8 @@ async fn device_buttons_are_visible_to_the_assistant_and_found_by_the_device_nam
         {"entity_id": "button.tapo_c225_secret", "state": "unknown", "attributes": {"friendly_name": "Скрытая"}},
         {"entity_id": "button.tapo_c225_banned", "state": "unknown", "attributes": {"friendly_name": "Исключённая"}},
         {"entity_id": "number.tapo_c225_pan_degrees", "state": "10", "attributes": {"friendly_name": "Угол поворота"}},
+        {"entity_id": "sensor.1st_hall_thermo_ema", "state": "22.4", "attributes": {"friendly_name": "1st_hall_thermo Температура EMA", "device_class": "temperature", "unit_of_measurement": "°C"}},
+        {"entity_id": "sensor.probe", "state": "41", "attributes": {"friendly_name": "Probe", "device_class": "humidity", "unit_of_measurement": "%"}},
         {"entity_id": "button.alone", "state": "unknown", "attributes": {"friendly_name": "Без устройства"}}
     ]);
     let states = entities.clone();
@@ -2064,6 +2123,44 @@ async fn device_buttons_are_visible_to_the_assistant_and_found_by_the_device_nam
     assert!(id.contains("pan_right") && id.contains("tilt_up"), "{id}");
     let number = search(json!({"action": "search", "domain": "number", "query": "Наблюдатель"})).await;
     assert!(number.contains("number.tapo_c225_pan_degrees"), "{number}");
+    // Комната и датчик одной фразой (#5): комната записана только у самой комнаты, а не в имени датчика.
+    for query in ["зал температура", "температура в зале", "Температура зал"] {
+        let found = search(json!({"action": "search", "query": query})).await;
+        assert!(found.contains("sensor.1st_hall_thermo_ema") && !found.contains("sensor.probe"), "{query}: {found}");
+    }
+    // У датчика английское имя: помогает его класс.
+    let humidity = search(json!({"action": "search", "query": "влажность в зале"})).await;
+    assert!(humidity.contains("sensor.probe") && !humidity.contains("thermo"), "{humidity}");
+    let nowhere = search(json!({"action": "search", "query": "кухня температура"})).await;
+    assert!(nowhere.starts_with("Ничего не найдено"), "{nowhere}");
+    ha.stop();
+    task.abort();
+}
+
+#[tokio::test]
+async fn big_homes_are_read_and_too_big_answer_names_its_size() {
+    // Дом с сотнями сущностей и длинными атрибутами не помещался в 4 МиБ, и плагин не видел ни одного устройства.
+    let mib = Arc::new(std::sync::atomic::AtomicUsize::new(6));
+    let size = mib.clone();
+    let app = Router::new().route("/api/states", get(move || {
+        let size = size.clone();
+        async move {
+            let note = "x".repeat(size.load(Ordering::SeqCst) * 1024 * 1024);
+            Json(json!([{"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Лампа", "note": note}}]))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({"url": url, "token": "big-home"});
+    let list = ha.request(json!({"op": "catalog", "config": cfg, "args": true})).await.unwrap();
+    assert_eq!(list[0]["entity_id"], "light.desk");
+
+    mib.store(17, Ordering::SeqCst);
+    let error = ha.request(json!({"op": "catalog", "config": cfg, "args": true})).await.unwrap_err().to_string();
+    assert!(error.contains("17 МиБ") && error.contains("16 МиБ"), "{error}");
     ha.stop();
     task.abort();
 }

@@ -1,6 +1,6 @@
 # Home Assistant
 
-**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Rust · v1.2.4
+**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Rust · v1.2.5
 
 Устройства, сцены и уборка комнат. Скрипты и автоматизации Джарвис создаёт голосом прямо в вашем HA.
 

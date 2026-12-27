@@ -15,8 +15,22 @@ pub(crate) struct MapRoom {
 pub(crate) struct MapRooms {
     pub rooms: Vec<MapRoom>,
 }
+/// Dreame Vacuum: `rooms` — словарь «карта → комнаты», `selected_map` — карта, по которой ездит робот.
+fn dreame_rooms(e: &Entity) -> Option<&Value> {
+    let maps = e.attributes["rooms"].as_object()?;
+    match e.attributes.get("selected_map")?.as_str() {
+        Some(map) => maps.get(map),
+        None if maps.len() == 1 => maps.values().next(),
+        None => None,
+    }
+}
+pub(crate) fn is_dreame(e: &Entity) -> bool {
+    e.domain() == "vacuum" && dreame_rooms(e).is_some()
+}
 pub(crate) fn parse_rooms(e: &Entity) -> Option<MapRooms> {
-    let value = if e.attributes.get("rooms").is_some() {
+    let value = if e.attributes["rooms"].is_object() {
+        json!({"rooms":dreame_rooms(e)?})
+    } else if e.attributes.get("rooms").is_some() {
         json!({"rooms":e.attributes["rooms"]})
     } else {
         serde_json::from_str(&e.state).ok()?
@@ -103,8 +117,11 @@ impl Client {
     }
     pub(crate) async fn discover_rooms(&self) -> Result<Vec<Room>, String> {
         let entities = self.catalog(true).await?;
-        let devices = self.device_entities().await?;
-        Ok(discover(&entities, &devices))
+        match self.device_entities().await {
+            Ok(devices) => Ok(discover(&entities, &devices)),
+            // Комнатам Dreame список устройств не нужен: они лежат в самом пылесосе.
+            Err(e) => Some(discover(&entities, &BTreeMap::new())).filter(|found| !found.is_empty()).ok_or(e),
+        }
     }
     pub(crate) async fn stop_base(&self, vacuum: &str, entities: &[Entity]) {
         let cached = self.ws.state.read().unwrap().device_map();
@@ -149,6 +166,10 @@ impl Client {
 pub(crate) fn discover(entities: &[Entity], devices: &BTreeMap<String, String>) -> Vec<Room> {
     let mut bindings = vec![];
     for v in entities.iter().filter(|e| e.domain() == "vacuum") {
+        if is_dreame(v) {
+            push_rooms(&mut bindings, v, v, v, "");
+            continue;
+        }
         let Some(device) = devices.get(&v.entity_id).filter(|d| !d.is_empty()) else {
             continue;
         };
@@ -188,30 +209,37 @@ pub(crate) fn discover(entities: &[Entity], devices: &BTreeMap<String, String>) 
             })
             .map(|e| e.entity_id.clone())
             .unwrap_or_default();
-        for r in parse_rooms(info).unwrap().rooms {
-            let id = match r.id {
-                Value::String(s) => s,
-                Value::Number(n) => n.to_string(),
-                _ => continue,
-            };
-            if r.name.is_empty() || id.is_empty() {
-                continue;
-            }
-            let (name, aliases) = room_name(&r.name);
-            bindings.push(Room {
-                name,
-                aliases,
-                vacuum: v.entity_id.clone(),
-                entity: action.entity_id.clone(),
-                room_ids: id,
-                info_entity: info.entity_id.clone(),
-                info_room: r.name,
-                result_entity: result.clone(),
-                service_data: Value::Null,
-            });
-        }
+        push_rooms(&mut bindings, v, action, info, &result);
     }
     bindings
+}
+fn push_rooms(bindings: &mut Vec<Room>, vacuum: &Entity, action: &Entity, info: &Entity, result: &str) {
+    for r in parse_rooms(info).into_iter().flat_map(|map| map.rooms) {
+        let id = match r.id {
+            Value::String(s) => s,
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if r.name.is_empty() || id.is_empty() {
+            continue;
+        }
+        let (name, aliases) = room_name(&r.name);
+        bindings.push(Room {
+            name,
+            aliases,
+            vacuum: vacuum.entity_id.clone(),
+            entity: action.entity_id.clone(),
+            room_ids: id,
+            info_entity: info.entity_id.clone(),
+            info_room: r.name,
+            result_entity: result.into(),
+            service_data: Value::Null,
+        });
+    }
+}
+/// Номера комнат для действия Dreame `vacuum_clean_segment`.
+pub(crate) fn segments(ids: &str) -> Result<Vec<u32>, String> {
+    ids.split(',').map(|id| id.trim().parse().map_err(|_| "Неверный номер комнаты на карте пылесоса.".to_string())).collect()
 }
 fn room_name(s: &str) -> (String, Vec<String>) {
     let name = match norm(s).as_str() {
