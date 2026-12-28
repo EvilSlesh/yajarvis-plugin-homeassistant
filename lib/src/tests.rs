@@ -2164,3 +2164,129 @@ async fn big_homes_are_read_and_too_big_answer_names_its_size() {
     ha.stop();
     task.abort();
 }
+
+#[tokio::test]
+async fn voice_control_never_reaches_hidden_devices() {
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let reads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (calls_api, reads_api) = (calls.clone(), reads.clone());
+    let states = json!([
+        {"entity_id": "switch.fan", "state": "on", "attributes": {"friendly_name": "Вентилятор"}},
+        {"entity_id": "switch.fireplace", "state": "off", "attributes": {"friendly_name": "Камин"}},
+        {"entity_id": "switch.fan_child_lock", "state": "off", "attributes": {"friendly_name": "Блокировка"}},
+        {"entity_id": "switch.kitchen", "state": "on", "attributes": {"friendly_name": "Кухня"}},
+        {"entity_id": "switch.cellar", "state": "on", "attributes": {"friendly_name": "Погреб"}},
+        {"entity_id": "script.leave_home", "state": "off", "attributes": {"friendly_name": "Ушёл"}}
+    ]);
+    let ws_states = states.clone();
+    let app = Router::new()
+        .route("/api/states", get(move || async move { Json(states) }))
+        .route("/api/states/{id}", get(move |Path(id): Path<String>| async move {
+            reads_api.lock().unwrap().push(id.clone());
+            Json(json!({"entity_id": id, "state": "off", "attributes": {}}))
+        }))
+        .route("/api/services/{domain}/{svc}", post(move |Path((domain, svc)): Path<(String, String)>, Json(body): Json<Value>| async move {
+            calls_api.lock().unwrap().push((format!("{domain}.{svc}"), body));
+            Json(json!([]))
+        }))
+        .route("/api/websocket", get(move |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |mut ws: WebSocket| async move {
+                ws.send(Message::Text(json!({"type": "auth_required"}).to_string().into())).await.unwrap();
+                let _ = ws.recv().await;
+                ws.send(Message::Text(json!({"type": "auth_ok"}).to_string().into())).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.recv().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let reply = match v["type"].as_str().unwrap_or("") {
+                        "config/entity_registry/list" => json!([
+                            {"entity_id": "switch.fan", "area_id": "zal", "device_id": "dev1"},
+                            {"entity_id": "switch.fireplace", "area_id": "zal", "device_id": "dev1"},
+                            {"entity_id": "switch.fan_child_lock", "area_id": "zal", "device_id": "dev1", "entity_category": "config"},
+                            {"entity_id": "switch.kitchen", "area_id": "kuhnia"},
+                            {"entity_id": "switch.cellar", "area_id": "pogreb", "hidden_by": "user"}
+                        ]),
+                        "config/area_registry/list" => json!([
+                            {"area_id": "zal", "name": "Зал"},
+                            {"area_id": "kuhnia", "name": "Кухня"},
+                            {"area_id": "pogreb", "name": "Погреб"}
+                        ]),
+                        "config/device_registry/list" => json!([{"id": "dev1", "name": "Блок"}]),
+                        "get_states" => ws_states.clone(),
+                        _ => Value::Null,
+                    };
+                    ws.send(Message::Text(json!({"id": v["id"], "type": "result", "success": true, "result": reply}).to_string().into())).await.unwrap();
+                }
+            })
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({
+        "url": url,
+        "token": "hidden-test",
+        "exclude_entities": ["switch.fireplace", "script.leave_home"]
+    });
+    let mut live = false;
+    for _ in 0..60 {
+        live = ha.request(json!({"op": "info", "config": cfg})).await.unwrap()["ws_connected"] == true;
+        if live {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(live);
+    let voice = |args: Value| ha.request(json!({"op": "control", "config": cfg, "args": args.to_string()}));
+    let mut failures = Vec::new();
+
+    for args in [
+        json!({"action": "turn_on", "entity_id": "switch.fireplace"}),
+        json!({"action": "turn_on", "entity_id": "switch.cellar"}),
+        json!({"action": "status", "entity_id": "switch.fireplace"}),
+        json!({"action": "get_state", "entity_id": "switch.fireplace"}),
+        json!({"action": "history", "entity_id": "switch.fireplace"}),
+        json!({"action": "batch", "actions": [{"action": "turn_on", "entity_id": "switch.fireplace"}]}),
+        json!({"action": "turn_off", "area": "Погреб", "domain": "switch"}),
+        json!({"action": "call_service", "service": "script.leave_home"}),
+        json!({"action": "call_service", "service": "switch.turn_off", "data": {"label_id": "all_switches"}}),
+        json!({"action": "call_service", "service": "switch.turn_off", "data": {"floor_id": "first"}}),
+    ] {
+        let answer = voice(args.clone()).await.unwrap();
+        let sent = std::mem::take(&mut *calls.lock().unwrap());
+        let read = std::mem::take(&mut *reads.lock().unwrap());
+        if !sent.is_empty() || !read.is_empty() || !answer.as_str().unwrap().contains("доступ") {
+            failures.push(format!("{args} -> {answer}, sent {sent:?}, read {read:?}"));
+        }
+    }
+
+    for args in [
+        json!({"action": "turn_off", "area": "Зал", "domain": "switch"}),
+        json!({"action": "call_service", "service": "switch.turn_off", "area": "Зал"}),
+        json!({"action": "call_service", "service": "switch.turn_off", "data": {"area_id": "zal"}}),
+        json!({"action": "call_service", "service": "switch.turn_off", "data": {"area_id": ["zal"]}}),
+        json!({"action": "call_service", "service": "switch.turn_off", "data": {"device_id": "dev1"}}),
+        json!({"action": "call_service", "service": "homeassistant.turn_off", "area": "Зал"}),
+    ] {
+        voice(args.clone()).await.unwrap();
+        let sent = std::mem::take(&mut *calls.lock().unwrap());
+        if sent.len() != 1 || sent[0].1 != json!({"entity_id": ["switch.fan"]}) {
+            failures.push(format!("{args} -> sent {sent:?}"));
+        }
+    }
+
+    voice(json!({"action": "turn_off", "area": "Кухня", "domain": "switch"})).await.unwrap();
+    let sent = std::mem::take(&mut *calls.lock().unwrap());
+    if sent != [("switch.turn_off".to_string(), json!({"area_id": "kuhnia"}))] {
+        failures.push(format!("room without hidden devices -> sent {sent:?}"));
+    }
+
+    ha.request(json!({"op": "panel_control", "config": cfg, "args": {"action": "turn_on", "entity_id": "switch.fireplace"}}))
+        .await
+        .unwrap();
+    let sent = std::mem::take(&mut *calls.lock().unwrap());
+    if sent.len() != 1 || sent[0].1["entity_id"] != "switch.fireplace" {
+        failures.push(format!("panel must still control a hidden device -> sent {sent:?}"));
+    }
+
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    task.abort();
+}

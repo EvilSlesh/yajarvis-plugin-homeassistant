@@ -86,6 +86,14 @@ fn filter_attributes(attrs: &Value) -> Value {
     Value::Object(out)
 }
 
+fn strings(raw: &Value) -> Vec<String> {
+    match raw {
+        Value::String(s) => s.split(',').map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).collect(),
+        Value::Array(list) => list.iter().filter_map(Value::as_str).map(|v| v.trim().to_owned()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn normalize_vacuum_start(args: &mut Value) -> Result<(), String> {
     let action = args["action"].as_str().unwrap_or("").trim();
     let raw = action == "call_service" && args["service"].as_str().is_some_and(|s| s.trim() == "vacuum.start");
@@ -110,6 +118,12 @@ fn normalize_vacuum_start(args: &mut Value) -> Result<(), String> {
 
 impl Client {
     pub(crate) async fn control(&self, args: Value) -> String {
+        if let Some(id) = args["entity_id"].as_str().map(str::trim)
+            && valid_entity(id)
+            && self.is_entity_excluded(id)
+        {
+            return format!("Сущность {id} исключена из доступа.");
+        }
         match self.try_control(args).await {
             Ok(s) => s,
             Err(e) => e,
@@ -157,7 +171,12 @@ impl Client {
                     return Ok(done);
                 }
             }
-            self.service(svc_domain, action, json!({"area_id": area_id}))
+            let area = json!(area_id);
+            let data = match self.visible_targets(svc_domain, "area_id", &area).await? {
+                Some(ids) => json!({"entity_id": ids}),
+                None => json!({"area_id": area}),
+            };
+            self.service(svc_domain, action, data)
                 .await
                 .map_err(|e| format!("Команда не выполнена: {e}"))?;
             self.cache.lock().unwrap().fetched = None;
@@ -1078,6 +1097,35 @@ impl Client {
         }
     }
 
+    async fn visible_targets(&self, domain: &str, key: &str, raw: &Value) -> Result<Option<Vec<String>>, String> {
+        let wanted = strings(raw);
+        let entities = self.catalog(false).await?;
+        let targets: Vec<&Entity> = {
+            let st = self.ws.state.read().unwrap();
+            entities
+                .iter()
+                .filter(|e| domain == "homeassistant" || e.domain() == domain)
+                .filter(|e| {
+                    let meta = st.entity_meta.get(&e.entity_id);
+                    let owner = match key {
+                        "area_id" => self.area_of(&st, &e.entity_id).map(|a| a.area_id.as_str()),
+                        _ => meta.and_then(|m| m.device_id.as_deref()),
+                    };
+                    meta.is_none_or(|m| m.entity_category.is_none())
+                        && owner.is_some_and(|id| wanted.iter().any(|w| w == id))
+                })
+                .collect()
+        };
+        let (hidden, visible): (Vec<&Entity>, Vec<&Entity>) = targets.into_iter().partition(|e| self.is_excluded(e));
+        if hidden.is_empty() {
+            return Ok(None);
+        }
+        if visible.is_empty() {
+            return Err("Все подходящие устройства исключены из доступа.".into());
+        }
+        Ok(Some(visible.into_iter().map(|e| e.entity_id.clone()).collect()))
+    }
+
     async fn action_call_service(
         &self,
         a: &serde_json::Map<String, Value>,
@@ -1123,6 +1171,24 @@ impl Client {
                 return Err(format!("Не найдена комната «{area}»."));
             };
             payload.insert("area_id".into(), json!(area_id));
+        }
+        if domain == "script"
+            && !matches!(svc, "turn_on" | "turn_off" | "toggle" | "reload")
+            && self.is_entity_excluded(svc_raw)
+        {
+            return Err(format!("Сущность {svc_raw} исключена из доступа."));
+        }
+        for key in ["area_id", "device_id"] {
+            let Some(raw) = payload.get(key).filter(|v| !v.is_null()).cloned() else { continue };
+            let Some(mut ids) = self.visible_targets(domain, key, &raw).await? else { continue };
+            payload.shift_remove(key);
+            ids.extend(strings(payload.get("entity_id").unwrap_or(&Value::Null)));
+            payload.insert("entity_id".into(), json!(ids));
+        }
+        if (payload.contains_key("floor_id") || payload.contains_key("label_id"))
+            && !(self.cfg.exclude_entities.is_empty() && self.cfg.exclude_domains.is_empty())
+        {
+            return Err("Часть устройств исключена из доступа. Укажи entity_id или комнату.".into());
         }
         let wants_resp = a
             .get("return_response")
