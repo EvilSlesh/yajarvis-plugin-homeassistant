@@ -729,6 +729,13 @@ impl Client {
                     return result;
                 }
             }
+            // script.turn_on returns before the script finishes. The robot may still
+            // be preparing, so a timeout is not a reason to send the command again.
+            if domain == "script" {
+                return Ok(format!(
+                    "Home Assistant принял команду уборки комнаты «{room_label}». Начало уборки пока не подтверждено. Проверь статус пылесоса чуть позже."
+                ));
+            }
             return Err(format!(
                 "Не удалось подтвердить уборку комнаты «{room_label}». Home Assistant принял команду, но подтверждения от пылесоса нет."
             ));

@@ -116,6 +116,9 @@ async fn service(
         .lock()
         .unwrap()
         .push((format!("{domain}/{action}"), v.clone()));
+    if v["entity_id"] == "script.rejected" {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let mut entities = s.entities.lock().unwrap();
     if let Some(e) = entities
         .iter_mut()
@@ -150,6 +153,12 @@ async fn service(
     {
         e.state = "cleaning".into();
         e.last_updated = jiff::Timestamp::now().to_string();
+    }
+    if v["entity_id"] == "script.declined"
+        && let Some(e) = entities.iter_mut().find(|e| e.entity_id == "sensor.result")
+    {
+        e.state = r#"{"code":9}"#.into();
+        e.last_reported = jiff::Timestamp::now().to_string();
     }
     if action == "send_message" && s.ack.load(Ordering::Relaxed) {
         if let Some(e) = entities.iter_mut().find(|e| e.entity_id == "sensor.result") {
@@ -461,7 +470,7 @@ async fn provider_cannot_widen_a_room_request_or_infer_success_from_an_old_clean
         json!({"action":"call_service","service":"vacuum.start","data":{"entity_id":"vacuum.mijia_5","room":"Bedroom"}}),
     ] {
         let result = ha.request(params(&server,"control",json!(arg.to_string()),vec![bedroom()])).await.unwrap();
-        assert!(result.as_str().unwrap().contains("Не удалось подтвердить"), "{result}");
+        assert_pending_room_script(&result);
     }
     let unknown = json!({"action":"start","entity_id":"vacuum.mijia_5","room":"Балкон"});
     let result = ha.request(params(&server, "control", json!(unknown.to_string()), vec![bedroom()])).await.unwrap();
@@ -471,18 +480,66 @@ async fn provider_cannot_widen_a_room_request_or_infer_success_from_an_old_clean
     assert!(posts.iter().all(|(p, data)| p == "script/turn_on" && data["entity_id"] == "script.clean_bedroom"));
 }
 
+fn assert_pending_room_script(reply: &Value) {
+    let text = reply.as_str().unwrap();
+    assert!(text.starts_with("Home Assistant принял команду"), "{text}");
+    assert!(text.contains("пока не подтверждено"), "{text}");
+    assert!(!text.contains("начал уборку"), "{text}");
+}
+
 #[tokio::test]
-async fn successful_http_without_robot_state_change_does_not_confirm_a_start() {
-    let server = server(vec![entity("vacuum.mijia_5", "docked"), entity("script.clean_bedroom", "off")]).await;
+async fn room_script_without_fresh_start_is_pending_and_not_retried() {
+    let server = server(vec![
+        entity("vacuum.mijia_5", "docked"),
+        entity("script.clean_bedroom", "off"),
+    ]).await;
     server.state.ack.store(false, Ordering::Relaxed);
     let ha = HomeAssistant::new().unwrap();
-    for action in ["start", "clean_room"] {
-        let mut arg = json!({"action":action,"entity_id":"vacuum.mijia_5"});
-        if action == "clean_room" { arg["room"] = json!("Спальня"); }
-        let reply = ha.request(params(&server,"control",json!(arg.to_string()),vec![bedroom()])).await.unwrap();
-        assert!(reply.as_str().unwrap().starts_with("Не удалось подтвердить"), "{reply}");
+    let args = json!(r#"{"action":"clean_room","room":"Спальня"}"#);
+    let reply = ha.request(params(&server, "control", args, vec![bedroom()])).await.unwrap();
+    assert_pending_room_script(&reply);
+
+    // The vacuum starts after the reply. Check its state without resending the script.
+    {
+        let mut entities = server.state.entities.lock().unwrap();
+        let robot = entities.iter_mut().find(|e| e.entity_id == "vacuum.mijia_5").unwrap();
+        robot.state = "cleaning".into();
+        robot.last_updated = jiff::Timestamp::now().to_string();
     }
-    assert_eq!(server.state.posts.lock().unwrap().len(), 2);
+    let status = json!(r#"{"action":"get_state","entity_id":"vacuum.mijia_5"}"#);
+    let reply = ha.request(params(&server, "control", status, vec![bedroom()])).await.unwrap();
+    assert!(reply.as_str().unwrap().contains("убирает"), "{reply}");
+    assert_eq!(server.state.posts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn room_script_rejections_are_not_pending() {
+    for (script, error) in [("script.rejected", "400"), ("script.declined", "код 9")] {
+        let server = server(vec![
+            entity("vacuum.mijia_5", "docked"),
+            entity(script, "off"),
+            entity("sensor.result", "unknown"),
+        ]).await;
+        let mut room = bedroom();
+        room.entity = script.into();
+        room.result_entity = "sensor.result".into();
+        let ha = HomeAssistant::new().unwrap();
+        let args = json!(r#"{"action":"clean_room","room":"Спальня"}"#);
+        let reply = ha.request(params(&server, "control", args, vec![room])).await.unwrap();
+        assert!(reply.as_str().unwrap().contains(error), "{reply}");
+        assert_eq!(server.state.posts.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn successful_http_without_robot_state_change_does_not_confirm_a_start() {
+    let server = server(vec![entity("vacuum.mijia_5", "docked")]).await;
+    server.state.ack.store(false, Ordering::Relaxed);
+    let ha = HomeAssistant::new().unwrap();
+    let args = json!(r#"{"action":"start","entity_id":"vacuum.mijia_5"}"#);
+    let reply = ha.request(params(&server, "control", args, vec![])).await.unwrap();
+    assert!(reply.as_str().unwrap().starts_with("Не удалось подтвердить"), "{reply}");
+    assert_eq!(server.state.posts.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
