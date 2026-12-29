@@ -568,6 +568,8 @@ pub(crate) struct Client {
     pub(crate) cache: Mutex<Cache>,
     pub(crate) ws: Arc<ws::WsHandle>,
     pub(crate) local: local::LocalRules,
+    /// Устройства и фразы обновляются в фоне.
+    pub(crate) refreshing: std::sync::atomic::AtomicBool,
 }
 
 pub struct HomeAssistant {
@@ -642,6 +644,7 @@ impl HomeAssistant {
             local,
             cache: Mutex::default(),
             ws,
+            refreshing: Default::default(),
         }
     }
 

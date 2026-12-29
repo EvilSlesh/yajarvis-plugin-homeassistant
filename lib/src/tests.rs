@@ -23,6 +23,9 @@ struct Fake {
     conv_calls: Arc<Mutex<Vec<String>>>,
     reject: bool,
     ack: Arc<AtomicBool>,
+    /// Home Assistant думает над каждым ответом столько миллисекунд.
+    slow: Arc<std::sync::atomic::AtomicU64>,
+    configs_read: Arc<std::sync::atomic::AtomicU64>,
 }
 struct Server {
     url: String,
@@ -82,6 +85,7 @@ fn auth(h: &HeaderMap) -> bool {
         .is_some_and(|v| v == "Bearer test-token")
 }
 async fn states(State(s): State<Fake>, h: HeaderMap) -> Response {
+    tokio::time::sleep(Duration::from_millis(s.slow.load(Ordering::Relaxed))).await;
     if s.reject || !auth(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -195,6 +199,8 @@ async fn save_scene(State(s): State<Fake>, Path(key): Path<String>, h: HeaderMap
     Json(json!({"result":"ok"})).into_response()
 }
 async fn get_config(State(s): State<Fake>, Path((kind, key)): Path<(String, String)>, h: HeaderMap) -> Response {
+    s.configs_read.fetch_add(1, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(s.slow.load(Ordering::Relaxed))).await;
     if !auth(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
     if kind != "automation" {
         return StatusCode::NOT_FOUND.into_response();
@@ -272,6 +278,8 @@ async fn server(entities: Vec<Entity>) -> Server {
         conv_calls: Arc::default(),
         reject: false,
         ack: Arc::new(AtomicBool::new(true)),
+        slow: Arc::default(),
+        configs_read: Arc::default(),
     };
     let app = Router::new()
         .route("/api/states", get(states))
@@ -1752,6 +1760,73 @@ async fn custom_phrase_automations_fire_via_fast_path_including_oov_and_yo() {
 
     let calls = server.state.conv_calls.lock().unwrap().clone();
     assert_eq!(calls, ["подрочи хуй", "я ушёл"]);
+}
+
+/// Дом с медленным Home Assistant: список автоматизаций устарел, а человек просто разговаривает.
+async fn slow_home() -> (Server, HomeAssistant, Value) {
+    let mut auto = entity("automation.movie", "on");
+    auto.attributes = json!({"friendly_name": "Кино", "id": "1"});
+    let server = server(vec![auto, entity("light.hall", "off")]).await;
+    server.state.automations.lock().unwrap().insert("1".into(), json!({
+        "id": "1", "alias": "Кино", "actions": [],
+        "triggers": [{"trigger": "conversation", "command": "я смотрю кино"}],
+    }));
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({"url": server.url, "token": "test-token"});
+    ha.request(json!({"op": "phrases", "config": cfg, "args": false})).await.unwrap();
+    server.state.slow.store(2500, Ordering::Relaxed);
+    (server, ha, cfg)
+}
+
+fn expire(ha: &HomeAssistant) {
+    let client = ha.current.lock().unwrap().clone().unwrap();
+    let mut cache = client.cache.lock().unwrap();
+    let old = Instant::now().checked_sub(Duration::from_secs(500)).unwrap();
+    cache.fetched = Some(old);
+    cache.phrases.as_mut().unwrap().0 = old;
+    cache.automation_configs.values_mut().for_each(|(at, _)| *at = old);
+}
+
+async fn said(ha: &HomeAssistant, cfg: &Value, text: &str) -> (Value, Duration) {
+    let at = Instant::now();
+    (ha.request(json!({"op": "fast", "config": cfg, "args": text, "room": ""})).await.unwrap(), at.elapsed())
+}
+
+#[tokio::test]
+async fn a_talk_never_waits_for_the_list_of_automations() {
+    let (server, ha, cfg) = slow_home().await;
+    expire(&ha);
+    let read = server.state.configs_read.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        let (reply, took) = said(&ha, &cfg, "как дела у тебя").await;
+        assert_eq!(reply["handled"], false);
+        assert!(took < Duration::from_millis(500), "ответ ждал сценарии {took:?}");
+    }
+    // Устаревшая фраза всё равно работает и тоже сразу.
+    let (reply, took) = said(&ha, &cfg, "я смотрю кино").await;
+    assert_eq!((&reply["handled"], &reply["ok"]), (&json!(true), &json!(true)), "{reply}");
+    assert!(took < Duration::from_millis(500), "фраза ждала сценарии {took:?}");
+    assert_eq!(*server.state.conv_calls.lock().unwrap(), ["я смотрю кино"]);
+
+    // Список обновился в фоне, и только один раз.
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    assert_eq!(server.state.configs_read.load(Ordering::Relaxed), read + 1);
+    let client = ha.current.lock().unwrap().clone().unwrap();
+    assert!(client.cache.lock().unwrap().phrases.as_ref().unwrap().0.elapsed() < Duration::from_secs(10));
+    assert!(!client.refreshing.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn a_talk_does_not_wait_for_a_dead_home_assistant() {
+    let server = server(vec![entity("light.hall", "off")]).await;
+    server.state.slow.store(9000, Ordering::Relaxed);
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({"url": server.url, "token": "test-token"});
+    let (reply, took) = said(&ha, &cfg, "как дела у тебя").await;
+    assert_eq!(reply["handled"], false);
+    assert!(took < Duration::from_secs(2), "самая первая фраза ждала {took:?}");
+    let (_, took) = said(&ha, &cfg, "расскажи анекдот").await;
+    assert!(took < Duration::from_millis(500), "вторая ждала {took:?}");
 }
 
 #[tokio::test]

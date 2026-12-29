@@ -295,13 +295,19 @@ async fn apply_batch(c: &Client, items: Vec<Value>) -> Value {
 }
 
 impl Client {
-    pub(crate) async fn fast(&self, text: &str, speaker_room: &str) -> Value {
+    pub(crate) async fn fast(self: &Arc<Self>, text: &str, speaker_room: &str) -> Value {
         if !self.cfg.ready() {
             return json!({"handled": false, "answer": ""});
         }
-        let Ok(entities) = self.catalog(false).await else {
-            return json!({"handled": false, "answer": ""});
-        };
+        let intent = parse_intent(text);
+        let (mut entities, scenarios) = self.known().await;
+        // За свежим списком в сеть идём только ради команды, а не ради «как дела».
+        if intent.is_some() {
+            let Ok(latest) = self.catalog(false).await else {
+                return json!({"handled": false, "answer": ""});
+            };
+            entities = latest;
+        }
 
         // Проверка прямого совпадения со сценой / скриптом, псевдонимом или фразой-активатором автоматизации
         let bare_text = bare(text);
@@ -330,7 +336,7 @@ impl Client {
             let ok = !answer_is_error(&answer);
             return json!({"handled": true, "ok": ok, "silent": ok, "answer": answer});
         }
-        if let Ok(Value::Array(scenarios)) = self.phrases(false).await {
+        if let Value::Array(scenarios) = scenarios {
             for sc in &scenarios {
                 if let Some(phrases) = sc["phrases"].as_array()
                     && let Some(phrase) = phrases.iter().filter_map(Value::as_str).find(|p| {
@@ -351,7 +357,7 @@ impl Client {
             }
         }
 
-        let Some(intent) = parse_intent(text) else {
+        let Some(intent) = intent else {
             return json!({"handled": false, "answer": ""});
         };
 

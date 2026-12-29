@@ -4,6 +4,17 @@ use super::*;
 
 const MAX_VARIANTS: usize = 10;
 const CACHE_FOR: Duration = Duration::from_secs(120);
+/// Столько разговор ждёт самую первую загрузку. Дальше отвечаем по тому, что уже знаем.
+const FIRST_WAIT: Duration = Duration::from_millis(1500);
+
+/// Обновление закончилось, даже если оборвалось.
+struct Refreshing(Arc<Client>);
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        self.0.refreshing.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Разворачивает шаблон предложения HA в простые фразы: «[включи] пылесос» → «включи пылесос»,
 /// «пылесос»; «(включи|запусти) пылесос» → обе. Шаблоны со слотами {name} пропускаем.
@@ -98,6 +109,41 @@ impl Client {
             .collect())
     }
 
+    /// Устройства и фразы, известные прямо сейчас, пусть и не самые свежие. Сюда приходит каждая реплика
+    /// разговора, а перечитать полсотни автоматизаций — это до 6 с тишины вместо ответа. Обновляем в фоне.
+    pub(crate) async fn known(self: &Arc<Self>) -> (Vec<Entity>, Value) {
+        let live = || {
+            let ws = self.ws.state.read().unwrap();
+            (ws.connected && !ws.entities.is_empty()).then(|| ws.entities.values().cloned().collect::<Vec<_>>())
+        };
+        let (ready, fresh, failed) = {
+            let live = live().is_some();
+            let cache = self.cache.lock().unwrap();
+            (
+                (live || cache.fetched.is_some()) && cache.phrases.is_some(),
+                (live || cache.fetched.is_some_and(|at| at.elapsed() < Duration::from_secs(30)))
+                    && cache.phrases.as_ref().is_some_and(|(at, _)| at.elapsed() < CACHE_FOR),
+                cache.failed.is_some_and(|at| at.elapsed() < Duration::from_secs(60) && cache.fetched.is_none_or(|ok| at > ok)),
+            )
+        };
+        if !fresh && !self.refreshing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let guard = Refreshing(self.clone());
+            let task = tokio::spawn(async move {
+                let _ = guard.0.catalog(false).await;
+                let _ = guard.0.phrases(false).await;
+            });
+            if !ready && !failed {
+                let _ = tokio::time::timeout(FIRST_WAIT, task).await;
+            }
+        }
+        let live = live();
+        let cache = self.cache.lock().unwrap();
+        (
+            self.with_overrides(live.unwrap_or_else(|| cache.entities.clone())),
+            cache.phrases.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_else(|| self.local_phrases()),
+        )
+    }
+
     /// [{entity_id, name, phrases:[…]}] для всех включённых автоматизаций с фразами.
     pub(crate) async fn phrases(&self, force: bool) -> Result<Value, String> {
         if !force
@@ -161,9 +207,9 @@ impl Client {
         let query = normalize(text);
         let local = self.local_phrases();
         let cached = self.cache.lock().unwrap().phrases.as_ref()
-            .filter(|(at, _)| at.elapsed() < CACHE_FOR)
-            .map(|(_, rows)| rows.clone());
-        let entries = if let Some(cached) = cached {
+            .map(|(at, rows)| (at.elapsed() < CACHE_FOR, rows.clone()))
+            .filter(|(fresh, rows)| *fresh || rows.as_array().is_some_and(|rows| rows.iter().any(|e| phrase_matches(e, &query))));
+        let entries = if let Some((_, cached)) = cached {
             cached
         } else if local.as_array().is_some_and(|rows| rows.iter().any(|e| phrase_matches(e, &query))) {
             local
